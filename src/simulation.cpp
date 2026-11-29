@@ -21,6 +21,7 @@
 #include <vector>
 #include <cmath>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include "etx.h"
 #include "case2.h"
@@ -111,6 +112,8 @@ struct Network {
     vector<Sender> senders;       // sender 0 is always A
     vector<double> remaining;     // remaining ETX for every holder state
     vector<int> nextSender;       // chosen sender for every holder state
+    int relayMask = 0;
+    vector<double> subsetCosts;
     double theoreticalETX;
 };
 
@@ -276,6 +279,30 @@ int case1SenderLinks(int /*sender*/, double p[], int receiver[3],
     return 2;
 }
 
+string relaySetName(int mask) {
+    string names;
+    for (int relay = 0; mask; ++relay, mask >>= 1) {
+        if (mask & 1) {
+            if (!names.empty()) names += " ";
+            names += static_cast<char>('B' + relay);
+        }
+    }
+    return names.empty() ? "none" : names;
+}
+
+double evaluateSet(const Network& net, int relayCount, int mask,
+                   double* remaining = nullptr, int* nextSender = nullptr) {
+    vector<double> links = net.p;
+    for (int relay = 0; relay < relayCount; ++relay) {
+        if (!(mask & (1 << relay))) links[relay] = 0;
+    }
+    if (net.id == 2)
+        return calculateRouting(links.data(), true, true, false, remaining, nextSender);
+    if (net.id == 3)
+        return calculateCase3(links.data(), true, true, false, remaining, nextSender);
+    return calculateCase4(links.data(), true, true, true, false, remaining, nextSender);
+}
+
 bool buildNetwork(int id, const string& examplesFolder, Network& net) {
     net.id = id;
     LinksFunction links = 0;
@@ -328,16 +355,6 @@ bool buildNetwork(int id, const string& examplesFolder, Network& net) {
 
     if (!readProbabilities(examplesFolder, net)) return false;
 
-    ostringstream name;
-    name << id;
-    for (int s = 0; s < senderCount; s++) {
-        Sender sender;
-        sender.name = senderNames[s];
-        sender.count = links(s, &net.p[0], sender.receiver, sender.probability);
-        if (!buildIntervals(sender, name.str())) return false;
-        net.senders.push_back(sender);
-    }
-
     // Forwarding table from the existing ETX code.
     int states = 1 << net.flagNames.size();
     net.remaining.assign(states, INF);
@@ -352,16 +369,51 @@ bool buildNetwork(int id, const string& examplesFolder, Network& net) {
             if (net.remaining[st] != INF) net.nextSender[st] = 0;
         }
         net.theoreticalETX = net.remaining[0];
-    } else if (id == 2) {
-        net.theoreticalETX = calculateRouting(&net.p[0], true, true, false,
-                                              &net.remaining[0], &net.nextSender[0]);
-    } else if (id == 3) {
-        net.theoreticalETX = calculateCase3(&net.p[0], true, true, false,
-                                            &net.remaining[0], &net.nextSender[0]);
+        net.subsetCosts.push_back(net.theoreticalETX);
     } else {
-        net.theoreticalETX = calculateCase4(&net.p[0], true, true, true, false,
-                                            &net.remaining[0], &net.nextSender[0]);
+        int relayCount = senderCount - 1;
+        double minimum = INF;
+        for (int mask = 0; mask < (1 << relayCount); ++mask) {
+            double cost = evaluateSet(net, relayCount, mask);
+            net.subsetCosts.push_back(cost);
+            if (cost < minimum) minimum = cost;
+        }
+        net.theoreticalETX = minimum;
+        if (minimum == INF) return true;
+        int fewest = relayCount + 1;
+        for (int mask = 0; mask < (1 << relayCount); ++mask) {
+            if (net.subsetCosts[mask] - minimum > 1e-12 * minimum) continue;
+            int size = 0;
+            for (int bits = mask; bits; bits >>= 1) size += bits & 1;
+            if (size < fewest) {
+                net.relayMask = mask;
+                fewest = size;
+            }
+        }
+        net.theoreticalETX = evaluateSet(net, relayCount, net.relayMask,
+                                          net.remaining.data(), net.nextSender.data());
     }
+
+    ostringstream name;
+    name << id;
+    for (int s = 0; s < senderCount; s++) {
+        Sender sender;
+        sender.name = senderNames[s];
+        sender.count = links(s, &net.p[0], sender.receiver, sender.probability);
+        if (s == 0 && id != 1) {
+            int kept = 0;
+            for (int i = 0; i < sender.count; ++i) {
+                if (net.relayMask & (1 << sender.receiver[i])) {
+                    sender.receiver[kept] = sender.receiver[i];
+                    sender.probability[kept++] = sender.probability[i];
+                }
+            }
+            sender.count = kept;
+        }
+        if (!buildIntervals(sender, name.str())) return false;
+        net.senders.push_back(sender);
+    }
+
     return true;
 }
 
@@ -468,6 +520,14 @@ void printNetworkHeader(const Network& net, const string& examplesFolder) {
     cout << "  Destinations: " << nameList(destinationNames(net))
          << "  (the packet must reach all of them)\n";
 
+    cout << "  Candidate relays     Joint ETX from A\n";
+    for (size_t mask = 0; mask < net.subsetCosts.size(); ++mask) {
+        double cost = net.subsetCosts[mask];
+        cout << "    " << pad(relaySetName(mask), 19)
+             << (cost == INF ? "unreachable" : num(cost, 6)) << "\n";
+    }
+    cout << "  Selected relays: " << relaySetName(net.relayMask) << "\n";
+
     section("Link success probabilities  (from " + examplesFolder + "/case"
             + num(net.id, 0) + ".txt)");
     cout << "    Link      p (success)   link ETX = 1/p\n";
@@ -486,6 +546,7 @@ void printIntervalTables(const Network& net, ofstream& csv) {
     cout << "    case's probability.\n";
 
     for (size_t s = 0; s < net.senders.size(); s++) {
+        if (s && !(net.relayMask & (1 << (s - 1)))) continue;
         const Sender& sender = net.senders[s];
         vector<string> receivers = receiverNames(net, sender);
         cout << "\n    Sender " << sender.name << " broadcasts to "
@@ -574,7 +635,7 @@ bool simulateNetwork(const Network& net, long packets, int verbosePackets,
             // lowest remaining ETX. Every holder keeps its copy; a relay that
             // is not chosen now may still be chosen in a later state.
             int s = net.nextSender[state];
-            if (s < 0) {
+            if (s < 0 || (s > 0 && !(net.relayMask & (1 << (s - 1))))) {
                 cerr << "Error: network " << net.id << " cannot deliver to every "
                      << "destination from holders " << holdersText(net, state)
                      << " (a needed link has probability 0).\n";
@@ -718,8 +779,8 @@ void printNetworkResult(const Network& net, const Result& res, int stepNumber) {
 void printUsage() {
     cout << "Usage: simulation [--packets N] [--seed S] [--verbose] [--verbose-packets N]\n"
          << "                  [--log-random] [--examples DIR] [--out DIR]\n\n"
-         << "  --packets N          packets per network (default 10000)\n"
-         << "  --seed S             positive seed for randomgeneration() (default 42)\n"
+         << "  --packets N          packets per network (default 10)\n"
+         << "  --seed S             seed for randomgeneration() (default: clock-derived)\n"
          << "  --verbose            show the first packets of each network step by step\n"
          << "  --verbose-packets N  how many packets --verbose shows (default 10)\n"
          << "  --log-random         write every generated random number to\n"
@@ -863,8 +924,10 @@ void printSummary(const vector<Network>& networks, const vector<Result>& results
 }
 
 int main(int argc, char* argv[]) {
-    long packets = 10000;
-    long seed = 42;
+    long packets = 10;
+    const auto ticks = chrono::duration_cast<chrono::microseconds>(
+        chrono::system_clock::now().time_since_epoch()).count();
+    long seed = 1 + static_cast<unsigned long long>(ticks) % 2147483646ULL;
     bool verbose = false;
     bool logRandom = false;
     long verbosePackets = 10;
@@ -935,7 +998,7 @@ int main(int argc, char* argv[]) {
     }
     intervalsCsv << "network,sender,case,received,probability,interval_start,interval_end\n";
     summaryCsv << "network,destinations,packets,seed,theoretical_etx,simulated_mean,"
-                  "standard_error,abs_difference,percent_difference\n";
+                  "standard_error,abs_difference,percent_difference,selected_relays\n";
     nodeCsv << "network,sender,avg_transmissions_per_packet\n";
     destinationCsv << "network,destination,avg_transmissions_until_received\n";
     runningCsv << "network,packet,running_average,theoretical_etx\n";
@@ -983,7 +1046,7 @@ int main(int argc, char* argv[]) {
         summaryCsv << id << "," << destinationList << "," << packets << "," << seed << ","
                    << net.theoreticalETX << "," << res.mean << "," << res.standardError << ","
                    << fabs(difference) << "," << 100 * fabs(difference) / net.theoreticalETX
-                   << "\n";
+                   << "," << relaySetName(net.relayMask) << "\n";
         for (size_t s = 0; s < net.senders.size(); s++) {
             nodeCsv << id << "," << net.senders[s].name << "," << res.perSender[s] << "\n";
         }

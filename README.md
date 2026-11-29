@@ -132,28 +132,38 @@ Exact ties prefer A, then B, then C, then D where applicable.
 `src/simulation.cpp` sends packets through all four networks, one transmission at a time.
 It counts how many transmissions each packet needs and compares the average with the theoretical ETX that the code above calculates.
 
+Before sending any packets, the simulator evaluates every subset of candidate
+relays with the existing joint ETX solver. For these two-hop topologies,
+disabling reception from A at an excluded relay removes it from every reachable
+holder state. The selected set minimizes expected transmissions from A until
+all destinations receive the packet. Costs within a relative tolerance of
+1e-12 count as tied. Ties favor fewer relays, then the lowest subset mask in
+B, C, D bit order. Network 1 uses direct broadcasts. Each network's report
+lists the candidate costs, and summary.csv records the selected relays.
+Only A and members of that fixed set can broadcast during the simulation.
+
 ### Build and run
 
 Windows (PowerShell):
 
 ```powershell
 .\build.bat
-.\build\simulation.exe --packets 10000 --seed 42
+.\build\simulation.exe --packets 10
 ```
 
 macOS / Linux:
 
 ```sh
 ./build.sh
-./build/simulation --packets 10000 --seed 42
+./build/simulation --packets 10
 ```
 
 Options:
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--packets N` | packets simulated per network | 10000 |
-| `--seed S` | seed for the random number generator, 1 to 2147483646 | 42 |
+| `--packets N` | packets simulated per network | 10 |
+| `--seed S` | seed for the random number generator, 1 to 2147483646 | clock-derived |
 | `--verbose` | log the first packets of each network step by step | off |
 | `--verbose-packets N` | how many packets `--verbose` logs | 10 |
 | `--log-random` | write every generated random number to `random_numbers.csv` | off |
